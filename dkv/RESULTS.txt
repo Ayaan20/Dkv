@@ -1,0 +1,191 @@
+==================== dkv measured results ====================
+host: 2 vCPU, Linux 6.18.5-fc-v20, g++ 13, -O2
+all processes on one machine over loopback; treat absolute numbers as
+relative comparisons, not datacenter numbers.
+
+### unit tests
+  
+  == dkv unit tests ==
+  
+  AVL store
+    ok:   size after N inserts
+          height=17  AVL bound=21  (a plain BST would be ~20000)
+    ok:   height within AVL bound
+    ok:   point lookup
+    ok:   missing key returns false
+    ok:   overwrite
+    ok:   overwrite does not change size
+    ok:   erase
+    ok:   size after erase
+    ok:   scan returns keys in sorted order
+    ok:   height still bounded after 10k deletions
+  
+  LRU cache
+    ok:   hit on a
+    ok:   b evicted as least recently used
+    ok:   a, c, d retained
+    ok:   one eviction recorded
+    ok:   invalidate removes entry
+    ok:   clear empties cache
+  
+  Consistent hash ring
+    ok:   4 nodes
+    ok:   512 vnodes on the ring
+    ok:   replica sets hold distinct physical nodes
+          vnodes -> max deviation from an even share (40k probe keys, 4 nodes)
+               1 vnodes: worst node is 72.9% off even  (theory ~100%)
+               4 vnodes: worst node is 54.7% off even  (theory ~50%)
+              32 vnodes: worst node is 33.4% off even  (theory ~18%)
+             128 vnodes: worst node is 14.3% off even  (theory ~9%)
+    ok:   128 vnodes keeps every node within 25% of an even share
+             512 vnodes: worst node is 2.8% off even  (theory ~4%)
+    ok:   512 vnodes keeps every node within 15% of an even share
+          adding a 5th node moved 20.8% of keys (ideal 20.0%, hash-mod would move ~80%)
+    ok:   node addition moves well under 30% of keys
+    ok:   dead nodes excluded from replica sets
+  
+  Write-ahead log
+    ok:   two committed transactions recovered
+    ok:   one transaction left in doubt
+    ok:   committed DEL recovered with its key
+  
+  == all unit tests passed ==
+  
+
+### throughput / latency, 4 nodes rf=2, 8 client threads, 5k keys, 100B values
+--- read_pct=100 ---
+  threads=8 duration=8.0s keyspace=5000 valsize=100B read_pct=100%
+  ops=382618  errors=0  throughput=47822 ops/sec
+  latency us:  p50=148  p90=282  p95=334  p99=467  p99.9=1022  max=12030
+--- read_pct=90 ---
+  threads=8 duration=8.0s keyspace=5000 valsize=100B read_pct=90%
+  ops=268707  errors=7  throughput=33584 ops/sec
+  latency us:  p50=156  p90=506  p95=871  p99=1355  p99.9=2242  max=6669
+--- read_pct=50 ---
+  threads=8 duration=8.0s keyspace=5000 valsize=100B read_pct=50%
+  ops=134580  errors=39  throughput=16820 ops/sec
+  latency us:  p50=374  p90=949  p95=1085  p99=1449  p99.9=3000  max=7457
+--- read_pct=0 ---
+  threads=8 duration=8.0s keyspace=5000 valsize=100B read_pct=0%
+  ops=79130  errors=59  throughput=9890 ops/sec
+  latency us:  p50=760  p90=1134  p95=1306  p99=1735  p99.9=4411  max=7971
+
+### scaling with client concurrency (90/10 mix)
+  threads=1   ops=42419 errors=0 throughput=8483 ops/sec latency us: p50=79 p90=247 p95=423 p99=498 p99.9=910 max=4090 
+  threads=2   ops=186726 errors=1 throughput=37343 ops/sec latency us: p50=27 p90=144 p95=164 p99=352 p99.9=546 max=6140 
+  threads=4   ops=152729 errors=0 throughput=30543 ops/sec latency us: p50=83 p90=290 p95=487 p99=699 p99.9=1169 max=8199 
+  threads=8   ops=175551 errors=3 throughput=35103 ops/sec latency us: p50=152 p90=483 p95=818 p99=1248 p99.9=2002 max=9374 
+  threads=16  ops=173702 errors=9 throughput=34724 ops/sec latency us: p50=309 p90=961 p95=1660 p99=2591 p99.9=4271 max=22026 
+  threads=32  ops=171881 errors=24 throughput=34350 ops/sec latency us: p50=608 p90=1627 p95=3484 p99=5982 p99.9=10577 max=66533 
+
+### write-through LRU cache: on vs off (100% reads, 8 threads, 5k keys)
+  cache DISABLED (capacity 1):
+    ops=188523  errors=0  throughput=23561 ops/sec
+    latency us:  p50=313  p90=506  p95=588  p99=818  p99.9=2002  max=7490
+  cache ENABLED (capacity 20000):
+    ops=337740  errors=0  throughput=42213 ops/sec
+    latency us:  p50=170  p90=323  p95=385  p99=544  p99.9=1428  max=10584
+
+### integration suite (all claims)
+  cluster up: 4 nodes (rf=2, vnodes=128), coordinator on :7000
+  
+  == 1. basic put/get/delete round-trip ==
+    PASS  PUT returns OK
+    PASS  GET returns the value that was written
+    PASS  DEL returns OK
+    PASS  GET after DEL reports not found
+  
+  == 2. strong consistency across 2000 keys (write all, read all back) ==
+  verify: wrote=2000 missing=0 mismatched=0  PASS
+    PASS  2000/2000 keys read back byte-identical
+  
+  == 3. replication factor: every key lives on exactly 2 nodes ==
+    total key replicas across 4 nodes: 4000  (2000 distinct keys x rf=2 = 4000)
+    PASS  replica count matches rf=2
+  
+  == 4. two-phase commit: coordinator counters ==
+  OK gets=2002 puts=2001 dels=1 committed=2002 aborted=0 unavailable=0 read_fallbacks=1 failovers=0 rebalances=0 keys_migrated=0 cache_size=2000/20000 cache_hits=2001 cache_misses=1 hit_rate=100.0% evictions=0
+  
+  == 5. node failure -> detection, failover, no data loss ==
+    killing n2 ...
+    PASS  coordinator detected the dead node via heartbeats
+    PASS  all 2000 keys still readable and writable with one node down
+    re-replication:
+      coord: node n2 marked DOWN after 3 missed heartbeats; re-replicating
+  
+  == 6. node recovery -> rejoin and re-replicate ==
+    PASS  coordinator noticed the node came back
+  
+  == 7. dynamic membership: add a 5th node, measure how many keys move ==
+    OK joined=n5 keys_migrated=825
+    migration took 68 ms
+    PASS  only 825 of 4000 replicas moved (20.6% - a modulo hash would move ~80%)
+    PASS  no data lost during migration
+  
+  == 8. ring view after all membership changes ==
+  OK rf=2 vnodes_total=640
+    n1 127.0.0.1:7101 ALIVE
+    n2 127.0.0.1:7102 ALIVE
+    n3 127.0.0.1:7103 ALIVE
+    n4 127.0.0.1:7104 ALIVE
+    n5 127.0.0.1:7105 ALIVE
+  load distribution over 10000 probe keys (primary replica):
+    n1 1817 (18.17%)
+    n2 2203 (22.03%)
+    n3 2247 (22.47%)
+    n4 1808 (18.08%)
+    n5 1925 (19.25%)
+  
+  
+  == 9. final coordinator stats ==
+  OK gets=6002 puts=6001 dels=1 committed=6002 aborted=0 unavailable=0 read_fallbacks=1 failovers=1 rebalances=3 keys_migrated=1936 cache_size=2000/20000 cache_hits=6001 cache_misses=1 hit_rate=100.0% evictions=0
+  
+  == RESULT ==
+    all integration checks passed
+
+### chaos: hung node (SIGSTOP) vs crashed node (SIGKILL) under load
+  cluster up: 4 nodes (rf=2, vnodes=128), coordinator on :7000
+  
+  seeding 3000 keys ...
+  starting 6-thread 50/50 load for 14s
+    t=4s  SIGSTOP n3 (hang)   t=7s SIGCONT   t=9s SIGKILL n3   t=12s restart
+    SIGSTOP n3
+    SIGCONT n3
+    SIGKILL n3
+    restart n3 (replays its write-ahead log)
+  
+  
+  === benchmark ===
+  threads=6 duration=14.0s keyspace=3000 valsize=80B read_pct=50%
+  ops=154628  errors=3652  throughput=11044 ops/sec
+  latency us:  p50=293  p90=847  p95=998  p99=1863  p99.9=5405  max=1547694
+  
+  per-second error profile (this is your availability story):
+    t= 0s  ops=  9288  errors=     7 ( 0.08%)  
+    t= 1s  ops= 13704  errors=     6 ( 0.04%)  
+    t= 2s  ops= 15396  errors=     5 ( 0.03%)  
+    t= 3s  ops= 15366  errors=     2 ( 0.01%)  
+    t= 4s  ops=  4575  errors=     1 ( 0.02%)  
+    t= 5s  ops=    15  errors=     5 (33.33%)  ################
+    t= 7s  ops=  6881  errors=    19 ( 0.28%)  
+    t= 8s  ops=  9975  errors=    17 ( 0.17%)  
+    t= 9s  ops= 15818  errors=  3493 (22.08%)  ###########
+    t=10s  ops= 14825  errors=    78 ( 0.53%)  
+    t=11s  ops= 16073  errors=     7 ( 0.04%)  
+    t=12s  ops= 13668  errors=     5 ( 0.04%)  
+    t=13s  ops= 14661  errors=     4 ( 0.03%)  
+    t=14s  ops=  4383  errors=     3 ( 0.07%)  
+  
+  --- what the coordinator did ---
+    coord: node n3 marked DOWN after 3 missed heartbeats; re-replicating
+    coord: node n3 RECOVERED, re-replicating
+  
+  --- node n3 recovery log ---
+    [n3] recovery: 22089 committed, 11 in-doubt (presumptive abort)
+    [n3] listening on 7103 workers=2 keys=1583
+  
+  --- data integrity after the whole episode ---
+  verify: wrote=3000 missing=0 mismatched=0  PASS
+  
+  --- final stats ---
+  OK gets=83335 puts=83293 dels=0 committed=79641 aborted=3652 unavailable=0 read_fallbacks=0 failovers=1 rebalances=2 keys_migrated=1576 cache_size=3000/20000 cache_hits=80304 cache_misses=3031 hit_rate=96.4% evictions=0
